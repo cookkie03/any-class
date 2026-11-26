@@ -552,6 +552,7 @@ class TelegramBot:
 
         image_b64 = None
         file_saved = None
+        saved_path = None
         photo_rel = None
 
         # 1. Handle Photos
