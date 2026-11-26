@@ -67,14 +67,12 @@ def load_config():
 def extract_media_metadata(url, ytdlp_path="yt-dlp", whisper_path="whisper", status_callback=None):
     """Ultra-efficient media extraction pipeline (YouTube, Instagram Reels, TikTok, etc.).
     - Extracts complete metadata (title, author, tags, duration, description).
-    - Extracts subtitles or generates audio transcript with local Whisper.
+    - Checks subtitles first (instant transcript with zero CPU).
+    - If no subtitles: downloads audio into temp directory and runs Whisper.
     - Zero media stored: temporary audio is purged immediately on exit.
-    - Emits real-time progress callbacks for Telegram (pending -> scaricato -> metadati estratti -> trascritto).
+    - Emits real-time progress callbacks for Telegram strictly AT THE END of each phase.
     """
     import tempfile, shutil
-
-    if status_callback:
-        status_callback("📥 <b>[Scaricato / Metadata]</b>", "Lettura metadati multimediali con yt-dlp...")
 
     try:
         cmd = [
@@ -100,54 +98,106 @@ def extract_media_metadata(url, ytdlp_path="yt-dlp", whisper_path="whisper", sta
         desc = (d.get("description") or "").strip()
         tags = d.get("tags") or []
 
+        dur_str = ""
+        if duration:
+            mins, secs = divmod(int(duration), 60)
+            hours, mins = divmod(mins, 60)
+            dur_str = f"{hours}h {mins}m {secs}s" if hours else f"{mins}m {secs}s"
+
+        # 1. NOTIFICA METADATI ESTRATTI (solo DOPO il completamento del fetch metadati)
         if status_callback:
-            status_callback("🔍 <b>[Metadati Estratti]</b>", f"<b>{html.escape(title[:60])}</b>\nVerifica audio e trascrizione parlata...")
+            detail = f"<b>{html.escape(title[:60])}</b>"
+            if dur_str:
+                detail += f" ({dur_str})"
+            if channel:
+                detail += f"\nAutore: {html.escape(channel)}"
+            status_callback("🔍 <b>[Metadati Estratti]</b>", detail)
 
         transcript = ""
-        # Check subtitles / auto-captions
         sub_entries = d.get("subtitles") or d.get("automatic_captions") or {}
+        has_subtitles = any(k in sub_entries for k in ["it", "it-orig", "en", "en-orig"])
 
-        # Download audio into temporary directory and run Whisper, then purge
         with tempfile.TemporaryDirectory(prefix="anyclass_media_") as tmp_dir:
             tmp_path = Path(tmp_dir)
-            audio_out = tmp_path / "audio.mp3"
 
-            if status_callback:
-                status_callback("🎙️ <b>[Trascrizione Audio]</b>", f"Estrazione audio e trascrizione Whisper per: <i>{html.escape(title[:50])}</i>...")
-
-            dl_cmd = [
-                ytdlp_path,
-                "-x",
-                "--audio-format", "mp3",
-                "--audio-quality", "5",
-                "--no-playlist",
-                "--max-filesize", "120M",
-                "-o", str(audio_out),
-                url
-            ]
-            dl_res = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=90)
-
-            found_audio = list(tmp_path.glob("audio.*"))
-            if found_audio and found_audio[0].is_file():
-                w_cmd = [
-                    whisper_path,
-                    str(found_audio[0]),
-                    "--model", "base",
-                    "--output_format", "txt",
-                    "--output_dir", str(tmp_path)
+            # Prova prima l'estrazione sottotitoli veloce (2 secondi anziché minuti di CPU)
+            if has_subtitles:
+                sub_cmd = [
+                    ytdlp_path,
+                    "--write-sub",
+                    "--write-auto-sub",
+                    "--sub-lang", "it,it-orig,en,en-orig",
+                    "--convert-subs", "vtt",
+                    "--skip-download",
+                    "--no-playlist",
+                    "-o", str(tmp_path / "sub"),
+                    url
                 ]
-                w_res = subprocess.run(w_cmd, capture_output=True, text=True, timeout=180)
-                txt_files = list(tmp_path.glob("*.txt"))
-                if txt_files and txt_files[0].is_file():
-                    transcript = txt_files[0].read_text(encoding="utf-8", errors="replace").strip()
+                subprocess.run(sub_cmd, capture_output=True, text=True, timeout=25)
+                vtt_files = list(tmp_path.glob("*.vtt"))
+                if vtt_files:
+                    vtt_text = vtt_files[0].read_text(encoding="utf-8", errors="replace")
+                    lines = []
+                    for line in vtt_text.splitlines():
+                        line = line.strip()
+                        if not line or "-->" in line or line.startswith("WEBVTT") or line.startswith("NOTE") or line.isdigit():
+                            continue
+                        clean_line = re.sub(r"<[^>]+>", "", line).strip()
+                        if clean_line and (not lines or clean_line != lines[-1]):
+                            lines.append(clean_line)
+                    transcript = " ".join(lines).strip()
+                    # NOTIFICA TRASCRITTO (solo DOPO aver terminato l'estrazione testo)
+                    if transcript and status_callback:
+                        words = len(transcript.split())
+                        status_callback("🎙️ <b>[Trascritto]</b>", f"Sottotitoli estratti con successo ({words} parole).")
 
-        # Temporary audio directory is automatically deleted! No media kept on disk.
-        if status_callback:
-            if transcript:
-                status_callback("✅ <b>[Trascritto]</b>", f"<b>{html.escape(title[:60])}</b>\nTrascrizione audio completata ({len(transcript.split())} parole).")
-            else:
-                status_callback("✅ <b>[Metadati Estratti]</b>", f"<b>{html.escape(title[:60])}</b>\nMetadati salvati (nessun parlato estratto).")
+            # Se non ci sono sottotitoli (es. Reel, TikTok), scarica audio ed esegui Whisper locale
+            if not transcript:
+                audio_out = tmp_path / "audio.mp3"
+                dl_cmd = [
+                    ytdlp_path,
+                    "-x",
+                    "--audio-format", "mp3",
+                    "--audio-quality", "5",
+                    "--no-playlist",
+                    "--max-filesize", "150M",
+                    "-o", str(audio_out),
+                    url
+                ]
+                dl_res = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=120)
 
+                found_audio = list(tmp_path.glob("audio.*"))
+                if found_audio and found_audio[0].is_file():
+                    audio_mb = round(found_audio[0].stat().st_size / (1024 * 1024), 1)
+                    # NOTIFICA SCARICATO (solo DOPO il completamento effettivo del download audio)
+                    if status_callback:
+                        status_callback("📥 <b>[Scaricato]</b>", f"Audio scaricato ({audio_mb} MB). Avvio elaborazione vocale...")
+
+                    w_timeout = max(180, int((duration or 60) * 0.35))
+                    w_cmd = [
+                        whisper_path,
+                        str(found_audio[0]),
+                        "--model", "base",
+                        "--output_format", "txt",
+                        "--output_dir", str(tmp_path)
+                    ]
+                    try:
+                        w_res = subprocess.run(w_cmd, capture_output=True, text=True, timeout=w_timeout)
+                        txt_files = list(tmp_path.glob("*.txt"))
+                        if txt_files and txt_files[0].is_file():
+                            transcript = txt_files[0].read_text(encoding="utf-8", errors="replace").strip()
+                    except subprocess.TimeoutExpired:
+                        pass
+
+                    # NOTIFICA TRASCRITTO (solo DOPO aver terminato Whisper)
+                    if status_callback:
+                        if transcript:
+                            words = len(transcript.split())
+                            status_callback("🎙️ <b>[Trascritto]</b>", f"Trascrizione vocale completata ({words} parole).")
+                        else:
+                            status_callback("⚠️ <b>[Audio non trascritto]</b>", "Nessun parlato estratto (proseguo con metadati).")
+
+        # tmp_dir viene distrutto qui! Zero file multimediali conservati su disco.
         parts = [f"Titolo multimediale: {title}"]
         if channel:
             parts.append(f"Canale/Autore: {channel}")
@@ -555,10 +605,11 @@ class TelegramBot:
                 media_meta = extract_media_metadata(u, ytdlp_path, status_callback=status_cb)
                 is_video_url = True
             elif not is_video and self.cfg["preprocessing"].get("fetch_web_links", True):
-                status_cb("🌐 <b>[Scaricato / Webpage]</b>", "Download e parsing contenuto pagina web...")
                 media_meta = fetch_local_webpage(u)
                 if media_meta and media_meta.get("title"):
                     status_cb("🔍 <b>[Metadati Estratti]</b>", f"<b>{html.escape(media_meta['title'][:60])}</b>")
+                elif media_meta:
+                    status_cb("🌐 <b>[Scaricato]</b>", "Contenuto pagina web letto in locale.")
 
         evidence_parts = []
         if raw_text:
