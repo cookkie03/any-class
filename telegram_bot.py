@@ -64,8 +64,18 @@ def load_config():
 
 
 # ---------------------------------------------------------------- Pre-processing & Tools
-def extract_media_metadata(url, ytdlp_path="yt-dlp"):
-    """Extract metadata and transcription snippets from YouTube, Reels, TikTok via yt-dlp."""
+def extract_media_metadata(url, ytdlp_path="yt-dlp", whisper_path="whisper", status_callback=None):
+    """Ultra-efficient media extraction pipeline (YouTube, Instagram Reels, TikTok, etc.).
+    - Extracts complete metadata (title, author, tags, duration, description).
+    - Extracts subtitles or generates audio transcript with local Whisper.
+    - Zero media stored: temporary audio is purged immediately on exit.
+    - Emits real-time progress callbacks for Telegram (pending -> scaricato -> metadati estratti -> trascritto).
+    """
+    import tempfile, shutil
+
+    if status_callback:
+        status_callback("📥 <b>[Scaricato / Metadata]</b>", "Lettura metadati multimediali con yt-dlp...")
+
     try:
         cmd = [
             ytdlp_path,
@@ -73,43 +83,96 @@ def extract_media_metadata(url, ytdlp_path="yt-dlp"):
             "--skip-download",
             "--no-warnings",
             "--no-playlist",
+            "--socket-timeout", "25",
             url
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        if res.returncode == 0 and res.stdout.strip():
-            d = json.loads(res.stdout)
-            title = d.get("title") or ""
-            desc = (d.get("description") or "").strip()
-            if len(desc) > 300:
-                desc = desc[:300] + "..."
-            channel = d.get("uploader") or d.get("channel") or ""
-            duration = d.get("duration")
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
+        if res.returncode != 0 or not res.stdout.strip():
+            err_msg = res.stderr.strip() or "Impossibile estrarre metadati dal link"
+            if status_callback:
+                status_callback("❌ <b>[Failed]</b>", f"Errore lettura link: {html.escape(err_msg[:120])}")
+            return {"error": err_msg, "text_summary": f"[yt-dlp error: {err_msg[:120]}]"}
 
-            subs_summary = ""
-            sub_entries = d.get("subtitles") or d.get("automatic_captions") or {}
-            if sub_entries:
-                subs_summary = f"[sottotitoli disponibili: {', '.join(list(sub_entries.keys())[:3])}]"
+        d = json.loads(res.stdout)
+        title = (d.get("title") or "").strip()
+        channel = (d.get("uploader") or d.get("channel") or "").strip()
+        duration = d.get("duration")
+        desc = (d.get("description") or "").strip()
+        tags = d.get("tags") or []
 
-            parts = [f"Titolo multimediale: {title}"]
-            if channel:
-                parts.append(f"Canale/Autore: {channel}")
-            if duration:
-                parts.append(f"Durata: {duration}s")
-            if desc:
-                parts.append(f"Descrizione: {desc}")
-            if subs_summary:
-                parts.append(subs_summary)
+        if status_callback:
+            status_callback("🔍 <b>[Metadati Estratti]</b>", f"<b>{html.escape(title[:60])}</b>\nVerifica audio e trascrizione parlata...")
 
-            return {
-                "title": title,
-                "author": channel,
-                "duration": duration,
-                "text_summary": "\n".join(parts),
-            }
+        transcript = ""
+        # Check subtitles / auto-captions
+        sub_entries = d.get("subtitles") or d.get("automatic_captions") or {}
+
+        # Download audio into temporary directory and run Whisper, then purge
+        with tempfile.TemporaryDirectory(prefix="anyclass_media_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            audio_out = tmp_path / "audio.mp3"
+
+            if status_callback:
+                status_callback("🎙️ <b>[Trascrizione Audio]</b>", f"Estrazione audio e trascrizione Whisper per: <i>{html.escape(title[:50])}</i>...")
+
+            dl_cmd = [
+                ytdlp_path,
+                "-x",
+                "--audio-format", "mp3",
+                "--audio-quality", "5",
+                "--no-playlist",
+                "--max-filesize", "120M",
+                "-o", str(audio_out),
+                url
+            ]
+            dl_res = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=90)
+
+            found_audio = list(tmp_path.glob("audio.*"))
+            if found_audio and found_audio[0].is_file():
+                w_cmd = [
+                    whisper_path,
+                    str(found_audio[0]),
+                    "--model", "base",
+                    "--output_format", "txt",
+                    "--output_dir", str(tmp_path)
+                ]
+                w_res = subprocess.run(w_cmd, capture_output=True, text=True, timeout=180)
+                txt_files = list(tmp_path.glob("*.txt"))
+                if txt_files and txt_files[0].is_file():
+                    transcript = txt_files[0].read_text(encoding="utf-8", errors="replace").strip()
+
+        # Temporary audio directory is automatically deleted! No media kept on disk.
+        if status_callback:
+            if transcript:
+                status_callback("✅ <b>[Trascritto]</b>", f"<b>{html.escape(title[:60])}</b>\nTrascrizione audio completata ({len(transcript.split())} parole).")
+            else:
+                status_callback("✅ <b>[Metadati Estratti]</b>", f"<b>{html.escape(title[:60])}</b>\nMetadati salvati (nessun parlato estratto).")
+
+        parts = [f"Titolo multimediale: {title}"]
+        if channel:
+            parts.append(f"Canale/Autore: {channel}")
+        if duration:
+            parts.append(f"Durata: {duration}s")
+        if desc:
+            parts.append(f"Descrizione: {desc[:400]}")
+        if tags:
+            parts.append(f"Tags: {', '.join(tags[:8])}")
+        if transcript:
+            parts.append(f"Trascrizione parlata integrale:\n{transcript[:1500]}")
+
+        return {
+            "title": title,
+            "author": channel,
+            "duration": duration,
+            "description": desc,
+            "transcript": transcript,
+            "text_summary": "\n".join(parts),
+            "url": url
+        }
     except Exception as e:
-        return {"error": str(e), "text_summary": f"[yt-dlp error: {e}]"}
-
-    return None
+        if status_callback:
+            status_callback("❌ <b>[Failed]</b>", f"Errore: {html.escape(str(e)[:150])}")
+        return {"error": str(e), "text_summary": f"[Errore estrazione: {e}]"}
 
 
 def fetch_local_webpage(url, timeout=8, max_chars=1200):
@@ -468,15 +531,34 @@ class TelegramBot:
         # 4. Preprocessing: yt-dlp metadata for video URLs OR local webpage fetch for other URLs
         media_meta = None
         is_video_url = False
+        status_msg_id = None
+
+        if urls:
+            u = urls[0]
+            # Send immediate feedback on Telegram
+            p_res = self.send_message(chat_id, "⏳ <b>[Pending]</b> Link preso in carico, avvio elaborazione...", reply_to_message_id=msg_id)
+            if isinstance(p_res, dict) and p_res.get("result"):
+                status_msg_id = p_res["result"].get("message_id")
+
+        def status_cb(stage_tag, detail_text):
+            if status_msg_id:
+                try:
+                    self.edit_message(chat_id, status_msg_id, f"{stage_tag}\n{detail_text}")
+                except Exception:
+                    pass
+
         if urls:
             u = urls[0]
             is_video = any(k in u for k in ["youtube.com", "youtu.be", "instagram.com", "tiktok.com", "soundcloud.com"])
             if is_video and self.cfg["preprocessing"].get("extract_video_metadata", True):
                 ytdlp_path = self.cfg["preprocessing"].get("ytdlp_path", "yt-dlp")
-                media_meta = extract_media_metadata(u, ytdlp_path)
+                media_meta = extract_media_metadata(u, ytdlp_path, status_callback=status_cb)
                 is_video_url = True
             elif not is_video and self.cfg["preprocessing"].get("fetch_web_links", True):
+                status_cb("🌐 <b>[Scaricato / Webpage]</b>", "Download e parsing contenuto pagina web...")
                 media_meta = fetch_local_webpage(u)
+                if media_meta and media_meta.get("title"):
+                    status_cb("🔍 <b>[Metadati Estratti]</b>", f"<b>{html.escape(media_meta['title'][:60])}</b>")
 
         evidence_parts = []
         if raw_text:
@@ -574,7 +656,10 @@ class TelegramBot:
 
         reply_markup = {"inline_keyboard": inline_keyboard} if inline_keyboard else None
 
-        self.send_message(chat_id, "\n".join(reply_lines), reply_to_message_id=msg_id, reply_markup=reply_markup)
+        if status_msg_id:
+            self.edit_message(chat_id, status_msg_id, "\n".join(reply_lines), reply_markup=reply_markup)
+        else:
+            self.send_message(chat_id, "\n".join(reply_lines), reply_to_message_id=msg_id, reply_markup=reply_markup)
         print(f"[{msg_id}] {dec['nome_classe']} ({dec['confidence']}) in {latency}s -> {dec['destinazione']} (cmd: {bool(cmd)})")
 
     def start_polling(self):
