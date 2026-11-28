@@ -173,11 +173,11 @@ def extract_media_metadata(url, ytdlp_path="yt-dlp", whisper_path="whisper", sta
                     if status_callback:
                         status_callback("📥 <b>[Scaricato]</b>", f"Audio scaricato ({audio_mb} MB). Avvio elaborazione vocale...")
 
-                    w_timeout = max(180, int((duration or 60) * 0.35))
+                    w_timeout = min(60, max(25, int((duration or 30) * 0.35)))
                     w_cmd = [
                         whisper_path,
                         str(found_audio[0]),
-                        "--model", "base",
+                        "--model", "tiny",
                         "--output_format", "txt",
                         "--output_dir", str(tmp_path)
                     ]
