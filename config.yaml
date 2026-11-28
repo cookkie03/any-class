@@ -128,9 +128,31 @@ classes:
     action: "Download audio offline con yt-dlp"
     command_template: 'yt-dlp -x --audio-format mp3 -o "~/Downloads/Telegram_Media/Thasup/%(title)s.%(ext)s" "{url}"'
 
+  luoghi_viaggi:
+    name: "Viaggi & Luoghi"
+    description: "Luoghi da visitare, mete turistiche, itinerari, viaggi, città, monumenti, hotel o attrazioni"
+    destination: "Notion: Viaggi & Luoghi"
+    action: "Salva in Notion Database 'Viaggi & Luoghi'"
+    command_template: null
+
+  ristoranti_locali:
+    name: "Ristoranti & Locali"
+    description: "Ristoranti, bar, locali, cibo fuori casa, pizzerie, street food, consigli culinari o recensioni di posti dove mangiare"
+    destination: "Notion: Ristoranti & Locali"
+    action: "Salva in Notion Database 'Ristoranti & Locali'"
+    command_template: null
+
   media_svago_generale:
     name: "Media & Svago"
-    description: "Reel Instagram, TikTok, meme, video di intrattenimento, viaggi o contenuti social generici"
+    description: "Reel Instagram, TikTok, meme, video di intrattenimento o contenuti social generici senza utilità pratica"
     destination: "Archivio Video (yt-dlp) & Notion Swipe File"
     action: "Download video locale con yt-dlp"
     command_template: 'yt-dlp -o "~/Downloads/Telegram_Media/Reels/%(title)s.%(ext)s" "{url}"'
+
+  spam_non_azionabile:
+    name: "Spam / Non Azionabile"
+    description: "Pubblicità spazzatura, promozioni commerciali non richieste, messaggi di servizio di bot, spam o contenuti privi di qualsiasi utilità o interesse"
+    destination: "Scartato (Spam)"
+    action: "Ignora e scarta elemento"
+    command_template: null
+
